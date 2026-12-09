@@ -72,6 +72,18 @@ or sandbox traffic whose egress routing is handled separately. The transport-def
 custom-CA-fallback terminal methods are deprecated legacy compatibility paths and must not be used
 for new product traffic.
 
+## TLS backend
+
+Clients without an explicit choice use the platform's native TLS library through reqwest, except on
+macOS, where they start from rustls. Apple's Secure Transport negotiates at most TLS 1.2 and rejects
+requests for TLS 1.3; rustls negotiates TLS 1.3 while still trusting the system keychain roots.
+
+A custom CA bundle (`CODEX_CA_CERTIFICATE` or `SSL_CERT_FILE`), a PEM client identity, and
+`http2_prior_knowledge` select rustls on every platform.
+
+Where native TLS remains the default, `RouteAwareClientPool::with_tls_backend_fallback` retries a
+recognized protocol negotiation failure once with rustls for that HTTPS origin.
+
 ## Route-aware pooling
 
 Use a long-lived `RouteAwareClientPool` when a component can send requests to more than one URL or

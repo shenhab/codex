@@ -59,6 +59,21 @@ enum TlsBackend {
     Rustls,
 }
 
+impl TlsBackend {
+    /// Selects the backend for builders that do not request one explicitly.
+    ///
+    /// On macOS, reqwest's default backend is Apple's Secure Transport, which negotiates at most
+    /// TLS 1.2 and rejects requests for TLS 1.3. Rustls negotiates TLS 1.3 there while still
+    /// trusting the system keychain roots. Other platforms keep the native backend.
+    const fn platform_default() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Rustls
+        } else {
+            Self::TransportDefault
+        }
+    }
+}
+
 impl HttpClientFactory {
     /// Builds an HTTP client for one fixed destination using the configured proxy policy.
     ///
@@ -441,7 +456,7 @@ impl Default for HttpClientBuilder {
             chatgpt_cloudflare_cookie_store: false,
             chatgpt_cookie_store: None,
             request_logging: RequestLogging::Enabled,
-            tls_backend: TlsBackend::TransportDefault,
+            tls_backend: TlsBackend::platform_default(),
             tls: HttpClientTlsConfig::default(),
             #[cfg(unix)]
             unix_socket: None,

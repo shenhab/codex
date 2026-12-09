@@ -114,3 +114,77 @@ async fn connection_close_prevents_reuse_when_server_ignores_it()
     );
     Ok(())
 }
+
+/// The default client must reach TLS 1.3-only servers on macOS, where reqwest's own default
+/// backend (Secure Transport) negotiates at most TLS 1.2.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn default_client_negotiates_tls13_on_macos() -> Result<(), Box<dyn std::error::Error>> {
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::thread;
+
+    codex_utils_rustls_provider::ensure_rustls_crypto_provider();
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()])?;
+    let server = Arc::new(
+        rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], signing_key.into())?,
+    );
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let url = format!("https://{}/", listener.local_addr()?);
+    let server = thread::spawn(move || serve_tls13_only(listener, server));
+
+    let mut builder = HttpClientBuilder::new();
+    builder.tls =
+        HttpClientTlsConfig::default().with_root_certificate_pem(cert.pem().as_bytes())?;
+    let response = builder.build_direct()?.get(&url).send().await?;
+
+    assert!(response.status().is_success());
+    let served = server.join().map_err(|_| "TLS 1.3 test server panicked")?;
+    served.map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Accepts one connection, completes a TLS 1.3-only handshake, and answers one HTTP request.
+#[cfg(target_os = "macos")]
+fn serve_tls13_only(
+    listener: std::net::TcpListener,
+    server: Arc<rustls::ServerConfig>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::io::Read;
+    use std::io::Write;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    listener.set_nonblocking(true)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err("no client reached the TLS 1.3 test server".into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(server)?, stream);
+    let mut request = Vec::new();
+    let mut chunk = [0_u8; 1_024];
+    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+        let bytes_read = tls.read(&mut chunk)?;
+        if bytes_read == 0 {
+            return Err("client closed the connection before sending headers".into());
+        }
+        request.extend_from_slice(&chunk[..bytes_read]);
+    }
+    tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")?;
+    tls.flush()?;
+    Ok(())
+}
