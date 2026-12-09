@@ -20,149 +20,43 @@ concurrency:
   group: codex-gtx-release
   cancel-in-progress: false
 
-env:
-  # Cargo's built-in git fetcher fails on a submodule of the v8 dependency.
-  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-  CARGO_TERM_COLOR: always
-  # The package builder locates the repository through this variable.
-  CODEX_REPO_ROOT: ${{ github.workspace }}
-  TARGET: aarch64-apple-darwin
-
 jobs:
+  build:
+    name: Build codex-gtx (macOS, Apple Silicon)
+    uses: ./.github/workflows/codex-gtx-build.yml
+    with:
+      artifact-name: codex-gtx-${{ github.run_number }}-${{ github.sha }}-build
+
+  # GitHub cancels a queued job when none of its macOS machines picks it up in
+  # time. That says nothing about the build, so give it one more chance.
+  retry-build:
+    name: Build codex-gtx again (no macOS machine was assigned)
+    needs: build
+    if: needs.build.result == 'cancelled'
+    uses: ./.github/workflows/codex-gtx-build.yml
+    with:
+      artifact-name: codex-gtx-${{ github.run_number }}-${{ github.sha }}-retry-build
+
   release:
-    name: Build and release codex-gtx (macOS, Apple Silicon)
-    runs-on: macos-latest
-    timeout-minutes: 330
+    name: Publish the codex-gtx release
+    needs: [build, retry-build]
+    if: needs.build.result == 'success' || needs.retry-build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - name: Check out the repository
+      - name: Check out the release notes
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+          sparse-checkout: scripts/codex-gtx
+          sparse-checkout-cone-mode: false
 
-      # The package builder needs Python 3.10 or newer.
-      - name: Set up Python
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+      - name: Fetch the build
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          python-version: "3.12"
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
-        with:
-          targets: aarch64-apple-darwin
-
-      - name: Show the build machine
-        shell: bash
-        run: |
-          set -euo pipefail
-          total_ram="$(sysctl -n hw.memsize | awk '{printf "%.1f GiB\n", $1 / 1024 / 1024 / 1024}')"
-          echo "OS: $(sw_vers -productName) $(sw_vers -productVersion)"
-          echo "Hardware model: $(sysctl -n hw.model)"
-          echo "Logical CPUs: $(sysctl -n hw.logicalcpu)"
-          echo "Total RAM: ${total_ram}"
-          echo "Python: $(python3 --version)"
-          echo "Cargo: $(cargo --version)"
-          df -h .
-
-      - name: Keep the build within the machine's limits
-        shell: bash
-        run: |
-          set -euo pipefail
-          ram_gib=$(( $(sysctl -n hw.memsize) / 1024 / 1024 / 1024 ))
-          # Link-time optimization of the final binaries needs more memory than a
-          # small runner has. Without it the build is still a fully optimized
-          # release build.
-          if [ "${ram_gib}" -lt 16 ]; then
-            echo "CARGO_PROFILE_RELEASE_LTO=off" >> "${GITHUB_ENV}"
-            echo "Link-time optimization is off: the runner has ${ram_gib} GiB of RAM."
-          fi
-          # Line tables only help debug a build, and the package builder strips
-          # them from the release copies. Leaving them out keeps the build small.
-          echo "CARGO_PROFILE_RELEASE_DEBUG=none" >> "${GITHUB_ENV}"
-
-          free_gib="$(df -g . | awk 'NR == 2 { print $4 }')"
-          if [ "${free_gib}" -lt 35 ]; then
-            echo "Freeing disk space (${free_gib} GiB free)."
-            selected_xcode="$(xcode-select -p 2>/dev/null || true)"
-            for app in /Applications/Xcode*.app; do
-              [ -d "${app}" ] || continue
-              case "${selected_xcode}/" in
-                "${app}/"*) ;;
-                *)
-                  echo "Removing ${app}"
-                  sudo rm -rf "${app}"
-                  ;;
-              esac
-            done
-            for path in \
-              "${HOME}/Library/Android" \
-              "${HOME}/Library/Developer/Xcode/DerivedData" \
-              /Library/Developer/CoreSimulator/Volumes
-            do
-              if [ -e "${path}" ]; then
-                echo "Removing ${path}"
-                sudo rm -rf "${path}"
-              fi
-            done
-          fi
-          df -h .
-
-      # Only the downloads are cached. The build directory is larger than the
-      # cache limit.
-      - name: Remember Cargo downloads
-        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: codex-gtx-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('codex-rs/Cargo.lock') }}
-
-      - name: Build the Codex package
-        shell: bash
-        env:
-          STABLE_GIT_COMMIT: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          python3 scripts/build_codex_package.py \
-            --target "${TARGET}" \
-            --cargo-profile release \
-            --package-dir "${RUNNER_TEMP}/codex-gtx"
-
-      - name: Smoke-test the package
-        shell: bash
-        run: |
-          set -euo pipefail
-          package="${RUNNER_TEMP}/codex-gtx"
-          cat "${package}/codex-package.json"
-          "${package}/bin/codex" --version
-          "${package}/codex-path/rg" --version | head -n 1
-          # The installer runs Codex through a link. Do the same here.
-          mkdir -p "${RUNNER_TEMP}/bin"
-          ln -sfn "${package}/bin/codex" "${RUNNER_TEMP}/bin/codex-gtx"
-          "${RUNNER_TEMP}/bin/codex-gtx" --version
-
-      - name: Pack the release archive
-        shell: bash
-        run: |
-          set -euo pipefail
-          dist="${RUNNER_TEMP}/dist"
-          mkdir -p "${dist}"
-          asset="codex-gtx-${TARGET}.tar.gz"
-          # COPYFILE_DISABLE keeps macOS tar from adding "._" copies of file metadata.
-          COPYFILE_DISABLE=1 tar -C "${RUNNER_TEMP}" -czf "${dist}/${asset}" codex-gtx
-          (
-            cd "${dist}"
-            shasum -a 256 "${asset}" > SHA256SUMS
-            cat SHA256SUMS
-          )
-          # The archive unpacks to a single top-level folder.
-          tar -tzf "${dist}/${asset}" | head -n 5
-
-      - name: Keep the build as a workflow artifact
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
-        with:
-          name: codex-gtx-${{ github.run_number }}-${{ github.sha }}
-          path: ${{ runner.temp }}/dist
-          retention-days: 14
+          pattern: codex-gtx-${{ github.run_number }}-${{ github.sha }}-*
+          merge-multiple: true
+          path: dist
 
       - name: Publish the release
         shell: bash
@@ -172,7 +66,7 @@ jobs:
           set -euo pipefail
           short="${GITHUB_SHA::7}"
           tag="gtx-$(date -u +%Y.%m.%d)-${short}"
-          files=("${RUNNER_TEMP}/dist/"*)
+          files=(dist/*)
           release_args=(--repo "${GITHUB_REPOSITORY}")
           if gh release view "${tag}" "${release_args[@]}" >/dev/null 2>&1; then
             # Running the workflow again for the same day and commit refreshes
