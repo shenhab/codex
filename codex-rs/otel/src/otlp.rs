@@ -109,6 +109,11 @@ fn build_http_client_inner(
 ) -> Result<reqwest::blocking::Client, Box<dyn Error>> {
     let mut builder =
         reqwest::blocking::Client::builder().timeout(resolve_otlp_timeout(timeout_var));
+    // Apple's Secure Transport negotiates at most TLS 1.2, so macOS starts from rustls here
+    // just as the shared HttpClientBuilder does.
+    if cfg!(target_os = "macos") {
+        builder = builder.use_rustls_tls();
+    }
 
     if let Some(path) = tls.ca_certificate.as_ref() {
         let (pem, location) = read_bytes(path)?;

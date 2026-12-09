@@ -1,7 +1,8 @@
 //! Narrow TLS backend fallback for delegated requests that select their route per destination.
 //!
-//! Native TLS remains the default. A recognized connection-time protocol negotiation failure can
-//! select rustls for one HTTPS origin and outbound route without changing other destinations.
+//! Native TLS remains the default except on macOS, where builders start with rustls. A recognized
+//! connection-time protocol negotiation failure can select rustls for one HTTPS origin and
+//! outbound route without changing other destinations.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
