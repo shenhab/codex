@@ -107,13 +107,17 @@ fn build_http_client_inner(
     tls: &OtelTlsConfig,
     timeout_var: &str,
 ) -> Result<reqwest::blocking::Client, Box<dyn Error>> {
-    let mut builder =
-        reqwest::blocking::Client::builder().timeout(resolve_otlp_timeout(timeout_var));
-    // Apple's Secure Transport negotiates at most TLS 1.2, so macOS starts from rustls here
-    // just as the shared HttpClientBuilder does.
-    if cfg!(target_os = "macos") {
-        builder = builder.use_rustls_tls();
-    }
+    let timeout = resolve_otlp_timeout(timeout_var);
+    let mut builder = if uses_configured_certificates(tls) {
+        // The certificate paths below select their own TLS backend and trust store.
+        reqwest::blocking::Client::builder().timeout(timeout)
+    } else {
+        reqwest::blocking::ClientBuilder::from(
+            codex_http_client::apply_platform_tls_defaults(reqwest::Client::builder())
+                .map_err(|error| error.to_string())?,
+        )
+        .timeout(timeout)
+    };
 
     if let Some(path) = tls.ca_certificate.as_ref() {
         let (pem, location) = read_bytes(path)?;
@@ -153,6 +157,14 @@ fn build_http_client_inner(
     builder
         .build()
         .map_err(|error| Box::new(error) as Box<dyn Error>)
+}
+
+/// A configured certificate replaces the trust store or selects the client's own TLS backend, so
+/// the platform default must not add roots or settings in front of it.
+fn uses_configured_certificates(tls: &OtelTlsConfig) -> bool {
+    tls.ca_certificate.is_some()
+        || tls.client_certificate.is_some()
+        || tls.client_private_key.is_some()
 }
 
 pub(crate) enum HttpExporterTransport {
@@ -351,6 +363,26 @@ mod tests {
         });
 
         assert!(client.is_ok());
+    }
+
+    /// Building the blocking client must install the same rustls crypto provider as the shared HTTP
+    /// clients. Left to itself, reqwest falls back to one that cannot verify every enterprise
+    /// certificate.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn blocking_http_client_installs_the_workspace_crypto_provider() {
+        build_http_client(&OtelTlsConfig::default(), OTEL_EXPORTER_OTLP_TIMEOUT)
+            .expect("blocking HTTP client should build");
+
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("building the client installs a process-wide crypto provider");
+        assert!(
+            provider
+                .signature_verification_algorithms
+                .supported_schemes()
+                .contains(&rustls::SignatureScheme::ECDSA_NISTP521_SHA512),
+            "the client must not run on a provider that cannot verify every enterprise certificate"
+        );
     }
 
     #[test]

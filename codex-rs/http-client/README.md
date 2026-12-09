@@ -76,13 +76,27 @@ for new product traffic.
 
 Clients without an explicit choice use the platform's native TLS library through reqwest, except on
 macOS, where they start from rustls. Apple's Secure Transport negotiates at most TLS 1.2 and rejects
-requests for TLS 1.3; rustls negotiates TLS 1.3 while still trusting the system keychain roots.
+requests for TLS 1.3; rustls negotiates TLS 1.3 there.
+
+The macOS default keeps what the native backend provided. It stays on HTTP/1.1, and it trusts only
+the platform trust store instead of also the roots bundled with reqwest. Building a client fails
+when that store yields no certificates. `SSL_CERT_FILE` and `SSL_CERT_DIR` still replace the store,
+as they do for any rustls client.
 
 A custom CA bundle (`CODEX_CA_CERTIFICATE` or `SSL_CERT_FILE`), a PEM client identity, and
-`http2_prior_knowledge` select rustls on every platform.
+`http2_prior_knowledge` select rustls on every platform with reqwest's usual rustls settings: HTTP/2
+is negotiated, and the bundled and platform roots are trusted.
+
+Set `CODEX_TLS_BACKEND=native` to keep the native backend on macOS. Rustls cannot fetch a missing
+intermediate certificate the way a native verifier can, so a server that sends an incomplete chain
+fails there. Either point `CODEX_CA_CERTIFICATE` at a PEM file that contains the missing
+certificate, or set `CODEX_TLS_BACKEND=native`.
 
 Where native TLS remains the default, `RouteAwareClientPool::with_tls_backend_fallback` retries a
 recognized protocol negotiation failure once with rustls for that HTTPS origin.
+
+A crate that must configure a `reqwest::ClientBuilder` itself applies `apply_platform_tls_defaults`
+to it instead of choosing a TLS backend or trust store of its own.
 
 ## Route-aware pooling
 
