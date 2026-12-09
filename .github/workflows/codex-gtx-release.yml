@@ -28,19 +28,30 @@ jobs:
       artifact-name: codex-gtx-${{ github.run_number }}-${{ github.sha }}-build
 
   # GitHub cancels a queued job when none of its macOS machines picks it up in
-  # time. That says nothing about the build, so give it one more chance.
+  # time. That says nothing about the build, so give it two more chances. Each
+  # condition needs `!cancelled()`: without a status function GitHub adds an
+  # implicit `success()` and skips the job, while `always()` would also run
+  # after someone cancels the workflow on purpose.
   retry-build:
     name: Build codex-gtx again (no macOS machine was assigned)
     needs: build
-    if: needs.build.result == 'cancelled'
+    if: ${{ !cancelled() && needs.build.result == 'cancelled' }}
     uses: ./.github/workflows/codex-gtx-build.yml
     with:
       artifact-name: codex-gtx-${{ github.run_number }}-${{ github.sha }}-retry-build
 
+  last-build:
+    name: Build codex-gtx a last time (no macOS machine was assigned)
+    needs: retry-build
+    if: ${{ !cancelled() && needs.retry-build.result == 'cancelled' }}
+    uses: ./.github/workflows/codex-gtx-build.yml
+    with:
+      artifact-name: codex-gtx-${{ github.run_number }}-${{ github.sha }}-last-build
+
   release:
     name: Publish the codex-gtx release
-    needs: [build, retry-build]
-    if: needs.build.result == 'success' || needs.retry-build.result == 'success'
+    needs: [build, retry-build, last-build]
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.retry-build.result == 'success' || needs.last-build.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
