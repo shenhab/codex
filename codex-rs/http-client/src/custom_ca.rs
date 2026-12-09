@@ -131,6 +131,10 @@ pub enum BuildCustomCaTransportError {
     #[error("Failed to build HTTP client while using system root certificates: {0}")]
     BuildClientWithSystemRoots(#[source] reqwest::Error),
 
+    /// The platform trust store yielded nothing a client that must rely on it alone can trust.
+    #[error("Failed to load system root certificates: {detail}")]
+    LoadSystemRoots { detail: String },
+
     /// One parsed certificate block could not be registered with the websocket TLS root store.
     #[error(
         "Failed to register certificate #{certificate_index} from {} selected by {} in rustls root store: {source}. {hint}",
@@ -158,7 +162,8 @@ impl From<BuildCustomCaTransportError> for io::Error {
                 io::Error::new(io::ErrorKind::InvalidData, error)
             }
             BuildCustomCaTransportError::BuildClientWithCustomCa { .. }
-            | BuildCustomCaTransportError::BuildClientWithSystemRoots(_) => io::Error::other(error),
+            | BuildCustomCaTransportError::BuildClientWithSystemRoots(_)
+            | BuildCustomCaTransportError::LoadSystemRoots { .. } => io::Error::other(error),
         }
     }
 }
@@ -222,6 +227,14 @@ pub fn build_reqwest_client_for_subprocess_tests(
     builder: reqwest::ClientBuilder,
 ) -> Result<reqwest::Client, BuildCustomCaTransportError> {
     build_reqwest_client_with_env(&ProcessEnv, builder.no_proxy())
+}
+
+/// Whether `CODEX_CA_CERTIFICATE` or `SSL_CERT_FILE` currently selects a CA bundle.
+///
+/// A configured bundle makes [`build_reqwest_client_with_custom_ca`] select rustls with reqwest's
+/// usual settings, so a builder that will pass through it must not apply the platform default first.
+pub(crate) fn custom_ca_bundle_configured() -> bool {
+    ProcessEnv.configured_ca_bundle().is_some()
 }
 
 fn maybe_build_rustls_client_config_with_env(

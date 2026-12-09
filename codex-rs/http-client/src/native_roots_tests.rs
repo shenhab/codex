@@ -53,3 +53,26 @@ fn panicking_load_does_not_poison_later_trust_reads() {
     assert!(std::panic::catch_unwind(|| loader.load(|| panic!("interrupted load"))).is_err());
     assert!(loader.load(RootCertStore::empty).is_empty());
 }
+
+/// A client limited to the platform trust store must not be built with nothing to trust.
+#[test]
+fn platform_roots_must_not_be_empty() {
+    let error =
+        reqwest_root_certificates(&[]).expect_err("an empty trust store is not a usable root set");
+    assert_eq!(
+        error.to_string(),
+        "Failed to load system root certificates: the platform trust store returned no certificates"
+    );
+
+    let certificate =
+        CertificateDer::pem_slice_iter(include_bytes!("../tests/fixtures/test-ca.pem"))
+            .next()
+            .unwrap()
+            .expect("test fixture certificate should parse");
+    assert_eq!(
+        reqwest_root_certificates(&[certificate])
+            .expect("a certificate is a usable root")
+            .len(),
+        1
+    );
+}

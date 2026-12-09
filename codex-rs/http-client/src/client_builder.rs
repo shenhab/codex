@@ -25,7 +25,16 @@ use crate::client::HttpClientBackend;
 use crate::client::RequestLogging;
 use crate::client::TransportClient;
 use crate::custom_ca::build_reqwest_client_with_custom_ca;
+use crate::custom_ca::custom_ca_bundle_configured;
+use crate::native_roots::platform_root_certificates;
 use crate::with_chatgpt_cloudflare_cookie_store;
+
+/// Environment variable that asks for the platform's native TLS library instead of the default.
+///
+/// Set it to `native`. It matters on macOS, where clients otherwise start from rustls because
+/// Apple's Secure Transport negotiates at most TLS 1.2.
+pub const TLS_BACKEND_ENV: &str = "CODEX_TLS_BACKEND";
+const NATIVE_TLS_BACKEND: &str = "native";
 
 /// Configures an [`HttpClient`] without exposing the underlying HTTP implementation.
 ///
@@ -52,26 +61,80 @@ pub struct HttpClientBuilder {
     windows_proxy_pipe_path: Option<std::path::PathBuf>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// TLS backend selected for a client.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TlsBackend {
-    #[default]
-    TransportDefault,
+    /// The platform's native TLS library through reqwest's default backend.
+    Native,
+    /// Rustls chosen for what it adds, such as HTTP/2 or a PEM client identity. It keeps reqwest's
+    /// usual rustls settings: HTTP/2 is negotiated and the bundled and platform roots are trusted.
     Rustls,
+    /// Rustls standing in for native TLS on macOS, kept to what the native backend provided:
+    /// HTTP/1.1 and the platform trust store.
+    RustlsAsNative,
+}
+
+impl Default for TlsBackend {
+    /// The backend a builder without an explicit choice uses.
+    ///
+    /// On macOS, reqwest's default backend is Apple's Secure Transport, which negotiates at most
+    /// TLS 1.2 and rejects requests for TLS 1.3, so builders start from rustls there. Other
+    /// platforms keep the native backend, and so does macOS when [`TLS_BACKEND_ENV`] asks for it.
+    fn default() -> Self {
+        Self::for_native_request(native_tls_requested())
+    }
 }
 
 impl TlsBackend {
-    /// Selects the backend for builders that do not request one explicitly.
-    ///
-    /// On macOS, reqwest's default backend is Apple's Secure Transport, which negotiates at most
-    /// TLS 1.2 and rejects requests for TLS 1.3. Rustls negotiates TLS 1.3 there while still
-    /// trusting the system keychain roots. Other platforms keep the native backend.
-    const fn platform_default() -> Self {
-        if cfg!(target_os = "macos") {
-            Self::Rustls
+    /// The backend a new client uses, given whether [`TLS_BACKEND_ENV`] asks for the platform's
+    /// native TLS library.
+    fn for_native_request(native_requested: bool) -> Self {
+        if native_requested || !cfg!(target_os = "macos") {
+            Self::Native
         } else {
-            Self::TransportDefault
+            Self::RustlsAsNative
         }
     }
+}
+
+fn native_tls_requested() -> bool {
+    std::env::var(TLS_BACKEND_ENV).is_ok_and(|value| value.eq_ignore_ascii_case(NATIVE_TLS_BACKEND))
+}
+
+/// Gives `builder` the TLS backend and trust that a client without an explicit choice uses on
+/// this platform, and returns it for further configuration.
+///
+/// On macOS that is rustls standing in for native TLS: it negotiates TLS 1.3 and is limited to
+/// HTTP/1.1 and to the platform trust store, like the native backend it replaces. Other platforms,
+/// and macOS with [`TLS_BACKEND_ENV`] set to `native`, keep reqwest's default native backend.
+///
+/// Callers that must configure a `reqwest::ClientBuilder` themselves should start from this
+/// instead of choosing a TLS backend or trust store of their own.
+///
+/// # Errors
+///
+/// Returns an error when the platform trust store yields no certificates to trust.
+pub fn apply_platform_tls_defaults(
+    builder: reqwest::ClientBuilder,
+) -> Result<reqwest::ClientBuilder, BuildCustomCaTransportError> {
+    if TlsBackend::default() != TlsBackend::RustlsAsNative {
+        return Ok(builder);
+    }
+    let mut builder = select_rustls_as_native(builder);
+    for certificate in platform_root_certificates()? {
+        builder = builder.add_root_certificate(certificate);
+    }
+    Ok(builder)
+}
+
+/// Selects rustls with the limits of [`TlsBackend::RustlsAsNative`] and no roots, for callers
+/// that supply the roots themselves.
+fn select_rustls_as_native(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    ensure_rustls_crypto_provider();
+    builder
+        .use_rustls_tls()
+        .http1_only()
+        .tls_built_in_root_certs(false)
 }
 
 impl HttpClientFactory {
@@ -164,8 +227,12 @@ impl HttpClientBuilder {
         self.request_logging == RequestLogging::Enabled
     }
 
-    pub(crate) fn with_rustls_tls(mut self) -> Self {
-        self.tls_backend = TlsBackend::Rustls;
+    pub(crate) fn with_rustls_tls(self) -> Self {
+        self.with_backend(TlsBackend::Rustls)
+    }
+
+    fn with_backend(mut self, tls_backend: TlsBackend) -> Self {
+        self.tls_backend = tls_backend;
         self
     }
 
@@ -232,7 +299,7 @@ impl HttpClientBuilder {
             .into_client());
         }
         self.chatgpt_cookie_store = http_client_factory.chatgpt_cookie_store();
-        let (builder, request_logging, default_headers) = self.into_reqwest_parts();
+        let (builder, request_logging, default_headers) = self.into_reqwest_parts()?;
         let inner =
             crate::outbound_proxy::build_reqwest_client_for_route(builder, route_class, &route)?;
         Ok(HttpClient::from_parts(
@@ -251,7 +318,7 @@ impl HttpClientBuilder {
     ) -> Result<TransportClient, BuildRouteAwareHttpClientError> {
         self.chatgpt_cookie_store = http_client_factory.chatgpt_cookie_store();
         let explicit_roots = self.tls.root_certificate.is_some();
-        let (builder, request_logging, default_headers) = self.into_reqwest_parts();
+        let (builder, request_logging, default_headers) = self.into_reqwest_parts()?;
         let inner = if explicit_roots {
             crate::outbound_proxy::configure_builder_for_resolved_route(
                 builder,
@@ -291,7 +358,7 @@ impl HttpClientBuilder {
     pub fn build_direct(mut self) -> Result<HttpClient, BuildCustomCaTransportError> {
         let request_logging = self.request_logging;
         let default_headers = self.default_headers.take().unwrap_or_default();
-        build_reqwest_client_with_custom_ca(self.reqwest_builder(ProxyRouting::Direct))
+        build_reqwest_client_with_custom_ca(self.reqwest_builder(ProxyRouting::Direct)?)
             .map(|inner| HttpClient::from_parts(inner, request_logging, default_headers))
     }
 
@@ -347,7 +414,11 @@ impl HttpClientBuilder {
     ) -> TransportClient {
         let request_logging = self.request_logging;
         let default_headers = self.default_headers.take().unwrap_or_default();
-        let inner = match build_with_custom_ca(self.clone().reqwest_builder(proxy_routing)) {
+        let with_custom_ca = self
+            .clone()
+            .reqwest_builder(proxy_routing)
+            .and_then(build_with_custom_ca);
+        let inner = match with_custom_ca {
             Ok(inner) => inner,
             Err(error) => {
                 tracing::event!(
@@ -357,8 +428,16 @@ impl HttpClientBuilder {
                     "HTTP client fell back to system root certificates"
                 );
                 tracing::warn!(error = %error, "failed to build HTTP client with custom CA");
-                self.reqwest_builder(proxy_routing)
-                    .build()
+                // This path promises system roots. On macOS the platform default loads them through
+                // rustls, which `SSL_CERT_FILE` and `SSL_CERT_DIR` can redirect or empty, so the
+                // fallback keeps the native backend that reads the OS trust store directly.
+                self.with_backend(TlsBackend::Native)
+                    .reqwest_builder(proxy_routing)
+                    .and_then(|builder| {
+                        builder
+                            .build()
+                            .map_err(BuildCustomCaTransportError::BuildClientWithSystemRoots)
+                    })
                     .unwrap_or_else(|fallback_error| {
                         tracing::warn!(
                             error = %fallback_error,
@@ -371,25 +450,31 @@ impl HttpClientBuilder {
         TransportClient::new(inner, request_logging, default_headers)
     }
 
-    fn into_reqwest_parts(mut self) -> (reqwest::ClientBuilder, RequestLogging, HeaderMap) {
+    fn into_reqwest_parts(
+        mut self,
+    ) -> Result<(reqwest::ClientBuilder, RequestLogging, HeaderMap), BuildCustomCaTransportError>
+    {
         let request_logging = self.request_logging;
         let default_headers = self.default_headers.take().unwrap_or_default();
-        (
-            self.base_reqwest_builder(),
+        Ok((
+            self.base_reqwest_builder()?,
             request_logging,
             default_headers,
-        )
+        ))
     }
 
-    fn reqwest_builder(self, proxy_routing: ProxyRouting) -> reqwest::ClientBuilder {
-        let builder = self.base_reqwest_builder();
-        match proxy_routing {
+    fn reqwest_builder(
+        self,
+        proxy_routing: ProxyRouting,
+    ) -> Result<reqwest::ClientBuilder, BuildCustomCaTransportError> {
+        let builder = self.base_reqwest_builder()?;
+        Ok(match proxy_routing {
             ProxyRouting::TransportDefault => builder,
             ProxyRouting::Direct => builder.no_proxy(),
-        }
+        })
     }
 
-    fn base_reqwest_builder(self) -> reqwest::ClientBuilder {
+    fn base_reqwest_builder(self) -> Result<reqwest::ClientBuilder, BuildCustomCaTransportError> {
         let mut builder = reqwest::Client::builder();
         #[cfg(unix)]
         if let Some(path) = self.unix_socket {
@@ -410,10 +495,7 @@ impl HttpClientBuilder {
                 .http2_keep_alive_interval(interval)
                 .http2_keep_alive_timeout(timeout);
         }
-        if self.tls_backend == TlsBackend::Rustls || self.tls.client_identity.is_some() {
-            ensure_rustls_crypto_provider();
-            builder = builder.use_rustls_tls();
-        }
+        builder = Self::select_tls_backend(self.tls_backend, &self.tls, builder)?;
         if let Some(certificate) = self.tls.root_certificate {
             builder = builder
                 .tls_built_in_root_certs(false)
@@ -439,7 +521,40 @@ impl HttpClientBuilder {
                 None => with_chatgpt_cloudflare_cookie_store(builder),
             };
         }
-        builder
+        Ok(builder)
+    }
+
+    /// Applies a builder's TLS backend.
+    ///
+    /// A PEM client identity or a CA bundle selected by the environment makes
+    /// [`build_reqwest_client_with_custom_ca`] select rustls anyway, so those clients keep reqwest's
+    /// usual rustls settings. An explicit root replaces the platform roots, so the platform default
+    /// then only selects the backend and the HTTP version.
+    fn select_tls_backend(
+        tls_backend: TlsBackend,
+        tls: &HttpClientTlsConfig,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<reqwest::ClientBuilder, BuildCustomCaTransportError> {
+        let backend = if tls.client_identity.is_some() {
+            TlsBackend::Rustls
+        } else if tls_backend == TlsBackend::Native {
+            TlsBackend::Native
+        } else if custom_ca_bundle_configured() {
+            TlsBackend::Rustls
+        } else {
+            tls_backend
+        };
+        match backend {
+            TlsBackend::Native => Ok(builder),
+            TlsBackend::Rustls => {
+                ensure_rustls_crypto_provider();
+                Ok(builder.use_rustls_tls())
+            }
+            TlsBackend::RustlsAsNative if tls.root_certificate.is_some() => {
+                Ok(select_rustls_as_native(builder))
+            }
+            TlsBackend::RustlsAsNative => apply_platform_tls_defaults(builder),
+        }
     }
 }
 
@@ -456,7 +571,7 @@ impl Default for HttpClientBuilder {
             chatgpt_cloudflare_cookie_store: false,
             chatgpt_cookie_store: None,
             request_logging: RequestLogging::Enabled,
-            tls_backend: TlsBackend::platform_default(),
+            tls_backend: TlsBackend::default(),
             tls: HttpClientTlsConfig::default(),
             #[cfg(unix)]
             unix_socket: None,

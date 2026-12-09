@@ -31,6 +31,8 @@ pub use crate::chatgpt_routing_affinity::ChatGptRoutingAffinity;
 pub use crate::client::HttpClient;
 pub use crate::client::HttpError;
 pub use crate::client_builder::HttpClientBuilder;
+pub use crate::client_builder::TLS_BACKEND_ENV;
+pub use crate::client_builder::apply_platform_tls_defaults;
 pub use crate::client_tls::HttpClientTlsConfig;
 pub use crate::custom_ca::BuildCustomCaTransportError;
 /// Test-only subprocess hook for custom CA coverage.
