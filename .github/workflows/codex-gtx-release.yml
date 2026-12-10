@@ -23,17 +23,13 @@ concurrency:
   group: codex-gtx-release
   cancel-in-progress: false
 
-env:
-  # The branch that holds the released code.
-  CODEX_GTX_BRANCH: codex-gtx
-
 jobs:
   build:
     name: Build codex-gtx (macOS, Apple Silicon)
     uses: ./.github/workflows/codex-gtx-build.yml
     with:
       # A push to the release branch builds that commit. Anything else builds the branch head.
-      ref: ${{ github.ref_name == env.CODEX_GTX_BRANCH && github.ref || format('refs/heads/{0}', env.CODEX_GTX_BRANCH) }}
+      ref: ${{ github.ref_name == 'codex-gtx' && github.ref || 'refs/heads/codex-gtx' }}
       artifact-name: codex-gtx-${{ github.run_number }}-${{ github.sha }}-build
 
   release:

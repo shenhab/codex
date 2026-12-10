@@ -31,15 +31,18 @@ jobs:
         run: |
           set -euo pipefail
           # The build runs as a nested job, whose name contains " / ". A job that
-          # never got a machine has no steps at all.
-          steps="$(
+          # never got a machine has no steps at all. A run without a build job was
+          # rejected before it started, and re-queueing it cannot help.
+          jobs="$(
             gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs?filter=latest&per_page=100" \
-              --jq '[.jobs[] | select(.name | contains(" / ")) | .steps | length] | add // 0'
+              --jq '[.jobs[] | select(.name | contains(" / "))]'
           )"
-          echo "Steps the build ran: ${steps}"
-          if [ "${steps}" -eq 0 ]; then
+          builds="$(jq 'length' <<<"${jobs}")"
+          steps="$(jq 'map(.steps | length) | add // 0' <<<"${jobs}")"
+          echo "Build jobs: ${builds}. Steps they ran: ${steps}."
+          if [ "${builds}" -gt 0 ] && [ "${steps}" -eq 0 ]; then
             echo "No macOS machine was assigned. Queueing run ${RUN_ID} again."
             gh run rerun "${RUN_ID}" --repo "${GITHUB_REPOSITORY}"
           else
-            echo "The build started and did not finish. Leaving the run alone."
+            echo "Leaving the run alone."
           fi
