@@ -1,0 +1,45 @@
+# Gives the codex-gtx release more attempts at getting a macOS machine.
+#
+# GitHub cancels a queued job after about 15 minutes when none of its hosted macOS machines picks
+# it up. That is a capacity problem and says nothing about the build, so queue the run again. A
+# run that was cancelled on purpose is left alone: its conclusion is "cancelled", not "failure".
+name: codex-gtx release retry
+
+on:
+  workflow_run:
+    workflows:
+      - codex-gtx release
+    types:
+      - completed
+
+# Re-running a workflow writes to Actions.
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    name: Queue the codex-gtx release again
+    if: ${{ github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 3 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Queue it again only if the build never started
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          # The build runs as a nested job, whose name contains " / ". A job that
+          # never got a machine has no steps at all.
+          steps="$(
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs?filter=latest&per_page=100" \
+              --jq '[.jobs[] | select(.name | contains(" / ")) | .steps | length] | add // 0'
+          )"
+          echo "Steps the build ran: ${steps}"
+          if [ "${steps}" -eq 0 ]; then
+            echo "No macOS machine was assigned. Queueing run ${RUN_ID} again."
+            gh run rerun "${RUN_ID}" --repo "${GITHUB_REPOSITORY}"
+          else
+            echo "The build started and did not finish. Leaving the run alone."
+          fi

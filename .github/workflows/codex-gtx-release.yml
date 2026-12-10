@@ -1,8 +1,10 @@
-# Builds this fork's Codex CLI and publishes it as a GitHub release.
+# Builds codex-gtx and publishes it as a GitHub release.
 #
-# The release is the repository's canonical Codex package (see
-# scripts/codex_package/README.md). `scripts/codex-gtx/install.sh` installs the newest release and
-# puts a `codex-gtx` command on PATH.
+# codex-gtx is a Codex release plus this fork's TLS change, kept on the `codex-gtx` branch, so a
+# release has a real version number and can stand in for the official package of that version.
+# The release is the repository's canonical Codex package (see scripts/codex_package/README.md).
+# `scripts/codex-gtx/install.sh` installs the newest release and puts a `codex-gtx` command on
+# PATH.
 name: codex-gtx release
 
 on:
@@ -10,6 +12,7 @@ on:
   push:
     branches:
       - main
+      - codex-gtx
 
 # Creating the release tag and uploading its assets writes to repository contents.
 permissions:
@@ -20,40 +23,27 @@ concurrency:
   group: codex-gtx-release
   cancel-in-progress: false
 
+env:
+  # The branch that holds the released code.
+  CODEX_GTX_BRANCH: codex-gtx
+
 jobs:
   build:
     name: Build codex-gtx (macOS, Apple Silicon)
     uses: ./.github/workflows/codex-gtx-build.yml
     with:
+      # A push to the release branch builds that commit. Anything else builds the branch head.
+      ref: ${{ github.ref_name == env.CODEX_GTX_BRANCH && github.ref || format('refs/heads/{0}', env.CODEX_GTX_BRANCH) }}
       artifact-name: codex-gtx-${{ github.run_number }}-${{ github.sha }}-build
-
-  # GitHub cancels a queued job when none of its macOS machines picks it up in
-  # time. That says nothing about the build, so give it two more chances. Each
-  # condition needs `!cancelled()`: without a status function GitHub adds an
-  # implicit `success()` and skips the job, while `always()` would also run
-  # after someone cancels the workflow on purpose.
-  retry-build:
-    name: Build codex-gtx again (no macOS machine was assigned)
-    needs: build
-    if: ${{ !cancelled() && needs.build.result == 'cancelled' }}
-    uses: ./.github/workflows/codex-gtx-build.yml
-    with:
-      artifact-name: codex-gtx-${{ github.run_number }}-${{ github.sha }}-retry-build
-
-  last-build:
-    name: Build codex-gtx a last time (no macOS machine was assigned)
-    needs: retry-build
-    if: ${{ !cancelled() && needs.retry-build.result == 'cancelled' }}
-    uses: ./.github/workflows/codex-gtx-build.yml
-    with:
-      artifact-name: codex-gtx-${{ github.run_number }}-${{ github.sha }}-last-build
 
   release:
     name: Publish the codex-gtx release
-    needs: [build, retry-build, last-build]
-    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.retry-build.result == 'success' || needs.last-build.result == 'success') }}
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      COMMIT: ${{ needs.build.outputs.commit }}
+      VERSION: ${{ needs.build.outputs.version }}
     steps:
       - name: Check out the release notes
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -65,8 +55,7 @@ jobs:
       - name: Fetch the build
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: codex-gtx-${{ github.run_number }}-${{ github.sha }}-*
-          merge-multiple: true
+          name: codex-gtx-${{ github.run_number }}-${{ github.sha }}-build
           path: dist
 
       - name: Publish the release
@@ -75,8 +64,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          short="${GITHUB_SHA::7}"
-          tag="gtx-$(date -u +%Y.%m.%d)-${short}"
+          short="${COMMIT::7}"
+          day="$(date -u +%Y.%m.%d)"
+          tag="gtx-${VERSION}-${day}-${short}"
           files=(dist/*)
           release_args=(--repo "${GITHUB_REPOSITORY}")
           if gh release view "${tag}" "${release_args[@]}" >/dev/null 2>&1; then
@@ -85,8 +75,8 @@ jobs:
             gh release upload "${tag}" "${files[@]}" --clobber "${release_args[@]}"
           else
             gh release create "${tag}" "${files[@]}" \
-              --target "${GITHUB_SHA}" \
-              --title "codex-gtx $(date -u +%Y-%m-%d) (${short})" \
+              --target "${COMMIT}" \
+              --title "codex-gtx ${VERSION} ($(date -u +%Y-%m-%d), ${short})" \
               --notes-file scripts/codex-gtx/release-notes.md \
               --latest \
               "${release_args[@]}"

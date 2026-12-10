@@ -1,4 +1,4 @@
-# Builds this fork's Codex CLI into the codex-gtx release archive.
+# Builds codex-gtx into its release archive.
 #
 # This is called by `codex-gtx-release.yml` and is not meant to run on its own. It produces the
 # repository's canonical Codex package (see scripts/codex_package/README.md), then uploads
@@ -8,10 +8,21 @@ name: codex-gtx build
 on:
   workflow_call:
     inputs:
+      ref:
+        description: Branch or tag to build.
+        type: string
+        required: true
       artifact-name:
         description: Name of the workflow artifact that receives the release archive.
         type: string
         required: true
+    outputs:
+      commit:
+        description: Full hash of the commit that was built.
+        value: ${{ jobs.build.outputs.commit }}
+      version:
+        description: Codex version of the package, as recorded in its codex-package.json.
+        value: ${{ jobs.build.outputs.version }}
 
 permissions:
   contents: read
@@ -29,11 +40,15 @@ jobs:
     name: Build codex-gtx (macOS, Apple Silicon)
     runs-on: macos-latest
     timeout-minutes: 330
+    outputs:
+      commit: ${{ steps.record.outputs.commit }}
+      version: ${{ steps.record.outputs.version }}
     steps:
-      - name: Check out the repository
+      - name: Check out the code to build
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+          ref: ${{ inputs.ref }}
 
       # The package builder needs Python 3.10 or newer.
       - name: Set up Python
@@ -57,6 +72,7 @@ jobs:
           echo "Total RAM: ${total_ram}"
           echo "Python: $(python3 --version)"
           echo "Cargo: $(cargo --version)"
+          echo "Building commit: $(git rev-parse HEAD)"
           df -h .
 
       - name: Keep the build within the machine's limits
@@ -152,6 +168,16 @@ jobs:
           )
           # The archive unpacks to a single top-level folder.
           tar -tzf "${dist}/${asset}" | head -n 5
+
+      - name: Record what was built
+        id: record
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "commit=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+          version="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' \
+            "${RUNNER_TEMP}/codex-gtx/codex-package.json")"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
 
       - name: Keep the build as a workflow artifact
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0

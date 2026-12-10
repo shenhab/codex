@@ -1,4 +1,6 @@
-Codex CLI built from this repository by the `codex-gtx release` workflow.
+codex-gtx is a Codex release plus this fork's change that makes macOS use TLS 1.3, built from the
+`codex-gtx` branch. It has the version number of that release, so it can stand in for the official
+package of the same version. It is not signed by OpenAI.
 
 ## Install (macOS on Apple Silicon)
 
